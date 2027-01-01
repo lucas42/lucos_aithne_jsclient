@@ -39,7 +39,7 @@ function sanitiseError(error) {
 
 /**
  * True if a jose error indicates a JWKS infrastructure failure (aithne
- * unreachable or timed out) rather than a JWT validation failure (bad
+ * unreachable, timed out or not serving its key set) rather than a JWT validation failure (bad
  * signature, expired token, wrong audience, or an unrecognised kid).
  *
  * Checks BOTH `error.code` (the older direct-throw shape) and
@@ -50,6 +50,12 @@ function sanitiseError(error) {
  * Checking only `error.code` (as every copy-pasted consumer module did)
  * means the serve-stale fallback this function gates plausibly never
  * engages on a genuine connection-refused (lucas42/lucos#260 bug #1).
+ * Any other failure to connect (eg ECONNRESET, EAI_AGAIN) arrives as that
+ * same TypeError.
+ *
+ * jose throws ERR_JOSE_GENERIC only when the key endpoint answers with a
+ * non-200 status or a body which isn't JSON, and ERR_JWKS_INVALID only when
+ * the JSON isn't a usable key set.  None of those say anything about the token.
  *
  * Deliberately narrower than "any ERR_JWKS_* code": ERR_JWKS_NO_MATCHING_KEY
  * (thrown by RemoteJWKSet.getKey() when a token's kid isn't found) already
@@ -63,7 +69,8 @@ function sanitiseError(error) {
  */
 export function isJWKSInfraError(error) {
 	const code = error?.code ?? error?.cause?.code;
-	return code === 'ERR_JWKS_TIMEOUT' || code === 'ECONNREFUSED' || code === 'ENOTFOUND';
+	if (error instanceof TypeError && error.message === 'fetch failed') return true;
+	return ['ERR_JWKS_TIMEOUT', 'ECONNREFUSED', 'ENOTFOUND', 'ERR_JOSE_GENERIC', 'ERR_JWKS_INVALID'].includes(code);
 }
 
 /**
