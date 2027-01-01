@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { generateKeyPair, SignJWT, exportJWK, createLocalJWKSet } from 'jose';
+import { createServer } from 'node:http';
+import { generateKeyPair, SignJWT, exportJWK, createLocalJWKSet, createRemoteJWKSet, jwtVerify } from 'jose';
 
 import {
 	createAithneClient,
@@ -508,5 +509,71 @@ describe('end-to-end verification against real jose crypto', () => {
 		// origin, this token would verify. It must not.
 		const result = await aithne.verifySession('aithne_session=' + token);
 		assert.equal(result.outcome, 'unauthenticated');
+	});
+});
+
+// ─── error responses from the key endpoint ──────────────────────────────────
+
+describe('a key endpoint which answers with an error', () => {
+	const failures = {
+		'a 502': (res) => { res.statusCode = 502; res.end(); },
+		'a 404': (res) => { res.statusCode = 404; res.end(); },
+		'a redirect': (res) => { res.writeHead(302, { Location: '/elsewhere' }); res.end(); },
+		'a body which is not JSON': (res) => res.end('<html>'),
+		'a body which is not a key set': (res) => res.end('{}'),
+		'a reset connection': (res) => res.socket.resetAndDestroy(),
+	};
+
+	/** A stub of the key endpoint, which serves the keys until told to fail */
+	async function stubAithne(t) {
+		const { privateKey, publicKey } = await generateKeyPair('ES256', { extractable: true });
+		const jwk = { ...await exportJWK(publicKey), kid: 'known', alg: 'ES256' };
+		const stub = { failure: null };
+		const server = createServer((req, res) => (stub.failure ? stub.failure(res) : res.end(JSON.stringify({ keys: [jwk] }))));
+		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+		t.after(() => { server.closeAllConnections(); server.close(); });
+		stub.origin = `http://127.0.0.1:${server.address().port}`;
+		stub.sign = (kid = 'known') => new SignJWT({ sub: '42' })
+			.setProtectedHeader({ alg: 'ES256', kid })
+			.setIssuer(stub.origin)
+			.setAudience('l42.eu')
+			.setExpirationTime('5m')
+			.sign(privateKey);
+		return stub;
+	}
+
+	for (const [name, failure] of Object.entries(failures)) {
+		it(`is unavailable after ${name} with no key set to fall back on`, async (t) => {
+			const stub = await stubAithne(t);
+			stub.failure = failure;
+			const aithne = createAithneClient({ origin: stub.origin, logger: { warn() {} } });
+			const result = await aithne.verifyToken(await stub.sign());
+			assert.equal(result.outcome, 'unavailable');
+		});
+
+		it(`uses the last-known-good key set after ${name}, still refusing an unknown kid`, async (t) => {
+			const stub = await stubAithne(t);
+			// No caching or cooldown, so every check fetches the keys again
+			const remote = createRemoteJWKSet(new URL(`${stub.origin}/jwks`), { cacheMaxAge: 0, cooldownDuration: 0 });
+			const jwks = createServeStaleJWKS(remote, { logger: { warn() {} } });
+			await jwtVerify(await stub.sign(), jwks);
+			stub.failure = failure;
+			const { payload } = await jwtVerify(await stub.sign(), jwks);
+			assert.equal(payload.sub, '42');
+			const unknown = await stub.sign('unknown');
+			await assert.rejects(jwtVerify(unknown, jwks), { code: 'ERR_JWKS_NO_MATCHING_KEY' });
+		});
+	}
+
+	it('still calls an unknown kid unauthenticated when the endpoint is working', async (t) => {
+		const stub = await stubAithne(t);
+		const aithne = createAithneClient({ origin: stub.origin });
+		const result = await aithne.verifyToken(await stub.sign('unknown'));
+		assert.equal(result.outcome, 'unauthenticated');
+	});
+
+	it('treats any failed fetch as infrastructure, such as a DNS lookup failing with EAI_AGAIN', () => {
+		const cause = Object.assign(new Error('getaddrinfo EAI_AGAIN'), { code: 'EAI_AGAIN' });
+		assert.equal(isJWKSInfraError(new TypeError('fetch failed', { cause })), true);
 	});
 });
